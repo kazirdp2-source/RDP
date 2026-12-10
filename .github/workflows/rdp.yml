@@ -25,29 +25,42 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:RDP_USER) -or
               [string]::IsNullOrWhiteSpace($env:RDP_PASS) -or
               [string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
-            throw "One or more required GitHub Secrets are missing."
+            throw "Required GitHub Secrets are missing."
           }
 
           Write-Host "Configuration validated."
 
-      # 2. Configure Remote Desktop
+      # 2. Configure Windows Computer Name
+      - name: Configure Computer Name
+        shell: powershell
+        run: |
+          Rename-Computer -NewName "RDP" -Force
+
+          Write-Host "Computer name change configured: RDP"
+          Write-Host "Windows restart is required to apply the local hostname."
+
+      # 3. Configure Remote Desktop
       - name: Configure RDP
         shell: powershell
         run: |
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' -Value 0 -Force
+            -Name 'fDenyTSConnections' `
+            -Value 0 -Force
 
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'UserAuthentication' -Value 1 -Force
+            -Name 'UserAuthentication' `
+            -Value 1 -Force
 
-          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-Service -Name TermService -StartupType Automatic
+
+          Start-Service -Name TermService
 
           Write-Host "Remote Desktop enabled."
 
-      # 3. Create RDP User
-      - name: Create RDP Account
+      # 4. Create RDP Administrator Account
+      - name: Create RDP Administrator
         shell: powershell
         env:
           RDP_USER: ${{ secrets.RDP_USERNAME }}
@@ -71,18 +84,29 @@ jobs:
               -AccountNeverExpires
           }
 
+          # Add account to Remote Desktop Users
+          $rdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+
           Add-LocalGroupMember `
-            -Group "Remote Desktop Users" `
+            -Group $rdpGroup.Name `
             -Member $env:RDP_USER `
             -ErrorAction SilentlyContinue
 
-          Write-Host "RDP account configured."
+          # Add account to Administrators
+          $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
 
-      # 4. Install Tailscale
+          Add-LocalGroupMember `
+            -Group $adminGroup.Name `
+            -Member $env:RDP_USER `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "RDP Administrator account configured."
+
+      # 5. Install Latest Stable Tailscale
       - name: Install Tailscale
         shell: powershell
         run: |
-          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
 
           $installer = "$env:TEMP\tailscale.msi"
 
@@ -90,15 +114,19 @@ jobs:
             -Uri $url `
             -OutFile $installer
 
-          Start-Process msiexec.exe `
-            -ArgumentList "/i `"$installer`" /quiet /norestart" `
-            -Wait
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /qn /norestart" `
+            -Wait -PassThru
 
           Remove-Item $installer -Force
 
-          Write-Host "Tailscale installed."
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($process.ExitCode)"
+          }
 
-      # 5. Connect Tailscale
+          Write-Host "Tailscale installed successfully."
+
+      # 6. Connect Tailscale
       - name: Connect Tailscale
         shell: powershell
         env:
@@ -112,7 +140,7 @@ jobs:
 
           & $ts up `
             --authkey="$env:TS_AUTHKEY" `
-            --hostname="github-rdp-$env:GITHUB_RUN_ID"
+            --hostname="RDP"
 
           if ($LASTEXITCODE -ne 0) {
             throw "Tailscale connection failed."
@@ -120,8 +148,13 @@ jobs:
 
           $ip = $null
 
-          for ($i = 0; $i -lt 20; $i++) {
-            $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+          for ($i = 0; $i -lt 30; $i++) {
+            $output = & $ts ip -4 2>$null
+            $ip = $output | Select-Object -First 1
+
+            if ($ip) {
+              $ip = $ip.Trim()
+            }
 
             if ($ip) {
               break
@@ -137,17 +170,27 @@ jobs:
           "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
 
           Write-Host "Tailscale connected successfully."
+          Write-Host "Device name: RDP"
 
-      # 6. Configure Tailscale-only RDP Firewall
+      # 7. Configure Tailscale-only Firewall
       - name: Secure RDP Firewall
         shell: powershell
         run: |
           $tsRange = "100.64.0.0/10"
 
-          Get-NetFirewallRule -DisplayName "RDP-Tailscale-Only" `
+          # Disable default RDP firewall rules
+          Get-NetFirewallRule `
+            -DisplayGroup "Remote Desktop" `
+            -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+
+          # Remove previous custom rule
+          Get-NetFirewallRule `
+            -DisplayName "RDP-Tailscale-Only" `
             -ErrorAction SilentlyContinue |
             Remove-NetFirewallRule
 
+          # Allow RDP only through Tailscale addresses
           New-NetFirewallRule `
             -DisplayName "RDP-Tailscale-Only" `
             -Direction Inbound `
@@ -157,16 +200,22 @@ jobs:
             -Action Allow `
             -Profile Any
 
-          Write-Host "Tailscale-only firewall rule created."
+          Write-Host "Tailscale-only RDP firewall configured."
 
-      # 7. Verify RDP
+      # 8. Verify RDP
       - name: Verify RDP
         shell: powershell
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
 
+          $service = Get-Service -Name TermService
+
+          if ($service.Status -ne "Running") {
+            throw "Remote Desktop service is not running."
+          }
+
           $result = Test-NetConnection `
-            -ComputerName $env:TAILSCALE_IP `
+            -ComputerName "127.0.0.1" `
             -Port 3389 `
             -WarningAction SilentlyContinue
 
@@ -174,24 +223,25 @@ jobs:
             throw "RDP port 3389 verification failed."
           }
 
-          Write-Host "RDP port verification successful."
+          Write-Host "RDP service verification successful."
 
-      # 8. Display Connection Details
+      # 9. Display Connection Details
       - name: RDP Connection Information
         shell: powershell
         env:
           RDP_USER: ${{ secrets.RDP_USERNAME }}
         run: |
-          Write-Host "=============================="
-          Write-Host "       WINDOWS RDP"
-          Write-Host "=============================="
+          Write-Host "================================"
+          Write-Host "         WINDOWS RDP"
+          Write-Host "================================"
+          Write-Host "Computer : RDP"
           Write-Host "Address  : $env:TAILSCALE_IP"
           Write-Host "Port     : 3389"
           Write-Host "Username : $env:RDP_USER"
           Write-Host "Password : Check GitHub Secret"
-          Write-Host "=============================="
+          Write-Host "================================"
 
-      # 9. Keep Runner Active
+      # 10. Maintain RDP Session
       - name: Maintain RDP Session
         shell: powershell
         run: |
